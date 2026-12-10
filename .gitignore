@@ -20,3 +20,7 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
+# Cache Python
+__pycache__/
+*.pyc

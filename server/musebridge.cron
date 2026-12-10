@@ -1,0 +1,3 @@
+# Muse Talk Bridge: lampiran dihapus otomatis setelah 24 jam.
+*/15 * * * * root find /var/lib/musebridge/files -type f -mmin +1440 -delete
+30 * * * * root find /var/lib/musebridge/tmp -type f -mmin +60 -delete

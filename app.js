@@ -1,16 +1,22 @@
 "use strict";
 
-const STORAGE_KEY = "musetalk-bridge-config";
-const DOC_KEY = "museBridge";
-const MAX_ATTEMPTS = 5;
+const API = "/rest/v1";
+const HISTORY_LIMIT = 300;
+const FILE_TYPES = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+  mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime"
+};
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const FILE_TTL_MS = 24 * 60 * 60 * 1000;
+const FILE_PATH_RE = /^\/files\/[0-9a-f-]{36}\.(png|jpe?g|gif|webp|mp4|webm|mov)$/;
 
 const setupSection = document.getElementById("setup");
 const chatSection = document.getElementById("chat");
 const setupForm = document.getElementById("setup-form");
 const sendForm = document.getElementById("send-form");
 const nameInput = document.getElementById("name");
-const urlInput = document.getElementById("url");
-const keyInput = document.getElementById("key");
+const passwordInput = document.getElementById("password");
+const fileInput = document.getElementById("file-input");
 const messageInput = document.getElementById("message");
 const membersList = document.getElementById("members");
 const messagesList = document.getElementById("messages");
@@ -43,7 +49,7 @@ const ONLINE_WINDOW_MS = 10 * 60 * 1000;
 const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
 const NOTIFICATION_KEY = "musetalk-bridge-notifications";
 
-let config = loadConfig();
+let config = null;
 let refreshTimer = null;
 let busy = false;
 let currentDoc = null;
@@ -57,16 +63,9 @@ let unreadAfterId = null;
 let unreadBoundaryReady = false;
 let lastSeenWriteAt = 0;
 let notificationsEnabled = localStorage.getItem(NOTIFICATION_KEY) === "on";
-
-function loadConfig() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-    if (saved && saved.name && saved.url && saved.key) return saved;
-  } catch (_) {
-    // Abaikan konfigurasi lokal yang rusak.
-  }
-  return null;
-}
+let lastRev = null;
+// Elemen gambar/video dipakai ulang antar render supaya video tidak berhenti tiap refresh.
+const mediaCache = new Map();
 
 let statusTimer = null;
 let errorTimer = null;
@@ -138,229 +137,194 @@ function avatar(name, size, extraClass = "", singleInitial = false) {
   return item;
 }
 
-function normalizeUrl(value) {
-  const url = new URL(value.trim());
-  if (url.protocol !== "https:") {
-    throw new Error("Alamat Supabase harus memakai https.");
-  }
-  return url.origin;
-}
+class AuthError extends Error {}
 
-function headers() {
-  const result = {
-    apikey: config.key,
-    "Content-Type": "application/json"
-  };
-  if (/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(config.key)) {
-    result.Authorization = `Bearer ${config.key}`;
+function handleError(error) {
+  if (error instanceof AuthError) {
+    config = null;
+    currentDoc = null;
+    showSetup();
   }
-  return result;
+  setError(error.message);
 }
 
 async function readError(response) {
   let detail = "";
   try {
     const body = await response.json();
-    detail = body.message || body.hint || body.code || "";
+    detail = body.error || body.message || body.hint || body.code || "";
   } catch (_) {
-    detail = await response.text().catch(() => "");
+    // Badan respons bukan JSON.
   }
-
-  if (response.status === 401 || response.status === 403) {
-    return "Kunci anon ditolak server. Salin ulang kunci anon dari Project Settings > API.";
-  }
-  if (response.status === 404 || /app_data|relation|PGRST205/i.test(detail)) {
-    return "Tabel app_data belum ada. Jalankan SQL di README dulu.";
-  }
-  return `Server Supabase mengembalikan error ${response.status}${detail ? `: ${detail}` : ""}.`;
+  return `Server mengembalikan error ${response.status}${detail ? `: ${detail}` : ""}.`;
 }
 
-let cachedDocJson = null;
-let cachedDocHash = null;
-
-async function fetchFingerprint() {
-  try {
-    const response = await fetch(
-      `${config.url}/rest/v1/rpc/muse_bridge_fingerprint`,
-      {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify({ doc_key: DOC_KEY }),
-        cache: "no-store"
-      }
-    );
-    if (!response.ok) return null;
-    const rows = await response.json();
-    return Array.isArray(rows) && rows.length ? rows[0].doc_hash : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function fetchDoc() {
-  const hash = await fetchFingerprint();
-  if (hash && hash === cachedDocHash && cachedDocJson) {
-    return JSON.parse(cachedDocJson);
-  }
+async function api(path, options = {}) {
   let response;
   try {
-    response = await fetch(
-      `${config.url}/rest/v1/app_data?key=eq.${DOC_KEY}&select=value`,
-      { headers: headers(), cache: "no-store" }
-    );
-  } catch (_) {
-    throw new Error("Server Supabase tidak terjangkau. Periksa alamat proyek dan koneksi internet.");
-  }
-  if (!response.ok) throw new Error(await readError(response));
-
-  const rows = await response.json();
-  if (!Array.isArray(rows) || rows.length === 0) return null;
-  try {
-    cachedDocJson = rows[0].value;
-    cachedDocHash = hash;
-    return JSON.parse(rows[0].value);
-  } catch (_) {
-    throw new Error("Dokumen museBridge di server rusak atau bukan JSON yang valid.");
-  }
-}
-
-async function postDoc(doc) {
-  let response;
-  try {
-    response = await fetch(`${config.url}/rest/v1/app_data`, {
-      method: "POST",
-      headers: {
-        ...headers(),
-        Prefer: "resolution=merge-duplicates,return=minimal"
-      },
-      body: JSON.stringify([{ key: DOC_KEY, value: JSON.stringify(doc) }])
+    response = await fetch(`${API}${path}`, {
+      ...options,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) }
     });
   } catch (_) {
-    throw new Error("Server Supabase tidak terjangkau saat menyimpan. Periksa koneksi internet.");
+    throw new Error("Server tidak terjangkau. Periksa koneksi internet.");
   }
+  if (response.status === 401) throw new AuthError("Sesi berakhir. Silakan masuk lagi.");
   if (!response.ok) throw new Error(await readError(response));
-  cachedDocJson = JSON.stringify(doc);
-  cachedDocHash = null;
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
 }
 
-function emptyDoc() {
+function rowToMessage(row) {
+  const payload = row.payload || {};
+  const reactions = {};
+  for (const reaction of row.mt_message_reactions || []) {
+    (reactions[reaction.emoji] = reactions[reaction.emoji] || []).push(reaction.member_name);
+  }
   return {
-    seq: 0,
-    members: [{ name: config.name, role: "Owner", lastSeen: new Date().toISOString() }],
-    messages: [],
-    stok: [],
-    monitor: {}
+    id: row.id,
+    cid: row.cid,
+    from: row.sender,
+    to: row.recipient,
+    kind: "chat",
+    room: "umum",
+    text: row.body,
+    ts: row.created_at,
+    deleted: Boolean(row.deleted_at),
+    replyTo: payload.replyTo,
+    mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
+    reactions,
+    attachments: (Array.isArray(payload.attachments) ? payload.attachments : [])
+      .filter((item) => item && FILE_PATH_RE.test(String(item.path || "")))
+  };
+}
+
+// Sidik jari kecil dulu; data penuh hanya diunduh bila ada perubahan.
+async function fetchDoc() {
+  const fingerprint = await api("/rpc/mt_fingerprint", { method: "POST", body: "{}" });
+  const rev = Array.isArray(fingerprint) && fingerprint.length ? fingerprint[0].max_rev : null;
+  if (rev !== null && rev === lastRev && currentDoc) return currentDoc;
+  const [messages, members, presence, rooms] = await Promise.all([
+    api(`/mt_messages?select=id,cid,sender,recipient,body,payload,created_at,deleted_at,mt_message_reactions(member_name,emoji)&mt_message_reactions.deleted_at=is.null&room=eq.umum&order=id.desc&limit=${HISTORY_LIMIT}`),
+    api("/mt_members?select=name,role&deleted_at=is.null&order=role.desc,name"),
+    api("/mt_presence?select=member_name,last_seen"),
+    api("/mt_rooms?select=name&id=eq.umum")
+  ]);
+  lastRev = rev;
+  const seen = new Map(presence.map((row) => [row.member_name, row.last_seen]));
+  return {
+    roomName: rooms.length ? rooms[0].name : "Muse Talk",
+    members: members.map((row) => ({ name: row.name, role: row.role, lastSeen: seen.get(row.name) || "" })),
+    messages: messages.reverse().map(rowToMessage)
   };
 }
 
 function normalizeDoc(doc) {
   const normalized = { ...(doc || {}) };
-  normalized.seq = Number(normalized.seq) || 0;
   normalized.members = Array.isArray(normalized.members) ? normalized.members : [];
   normalized.messages = Array.isArray(normalized.messages) ? normalized.messages : [];
-  if (!Array.isArray(normalized.stok)) normalized.stok = [];
-  if (!normalized.monitor || typeof normalized.monitor !== "object") normalized.monitor = {};
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
     : "Muse Talk";
   return normalized;
 }
 
-function unionMembers(members) {
-  const byName = new Map();
-  for (const member of members) {
-    if (!member || !member.name) continue;
-    const previous = byName.get(member.name);
-    if (!previous) {
-      byName.set(member.name, { ...member });
-    } else {
-      // Urutan masukan menaruh bacaan terbaru lebih dulu. Gabungkan field
-      // aditif, tetapi jangan biarkan lastSeen lama menimpa yang baru.
-      const merged = { ...member, ...previous };
-      const previousSeen = Date.parse(previous.lastSeen || "") || 0;
-      const memberSeen = Date.parse(member.lastSeen || "") || 0;
-      if (memberSeen > previousSeen) merged.lastSeen = member.lastSeen;
-      byName.set(member.name, merged);
-    }
-  }
-  if (!byName.has(config.name)) {
-    byName.set(config.name, {
-      name: config.name,
-      role: "Owner",
-      lastSeen: new Date().toISOString()
+async function reloadAndRender() {
+  lastRev = null;
+  render(await fetchDoc());
+}
+
+// Server menentukan pengirim, penerima, dan daftar @mention (trigger mt_messages).
+async function insertMessage(text, extra = {}) {
+  const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const payload = { kind: "chat", ...extra };
+  if (replyToMessage && Number(replyToMessage.id)) payload.replyTo = Number(replyToMessage.id);
+  await api("/mt_messages", {
+    method: "POST",
+    headers: { Prefer: "return=minimal" },
+    body: JSON.stringify({
+      cid: `${config.name}-${Date.now()}-${random}`,
+      sender: config.name,
+      body: text,
+      payload
+    })
+  });
+}
+
+async function touchPresence() {
+  await api("/mt_presence?on_conflict=member_name", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ member_name: config.name, last_seen: new Date().toISOString() })
+  });
+}
+
+async function uploadAttachment(file) {
+  const match = /\.([a-z0-9]+)$/i.exec(file.name || "");
+  const ext = match ? match[1].toLowerCase() : "";
+  if (!FILE_TYPES[ext]) throw new Error("Hanya gambar (png, jpg, gif, webp) atau video (mp4, webm, mov).");
+  if (file.size > MAX_FILE_BYTES) throw new Error("Ukuran file maksimal 25 MB.");
+  const path = `/files/${crypto.randomUUID()}.${ext}`;
+  let response;
+  try {
+    response = await fetch(path, {
+      method: "PUT",
+      body: file,
+      credentials: "same-origin",
+      headers: { "Content-Type": FILE_TYPES[ext] }
     });
+  } catch (_) {
+    throw new Error("Upload gagal. Periksa koneksi internet.");
   }
-  return [...byName.values()];
+  if (response.status === 401) throw new AuthError("Sesi berakhir. Silakan masuk lagi.");
+  if (response.status === 413) throw new Error("Ukuran file maksimal 25 MB.");
+  if (!response.ok) throw new Error(`Upload gagal (error ${response.status}).`);
+  return { path, mime: FILE_TYPES[ext], size: file.size, name: String(file.name || "").slice(0, 120) };
 }
 
-function unionMessages(existing, desiredMessage) {
-  const byCid = new Map();
-  const withoutCid = [];
+function formatSize(bytes) {
+  const size = Number(bytes) || 0;
+  return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
 
-  for (const message of existing) {
-    if (message && message.cid) {
-      if (!byCid.has(message.cid)) byCid.set(message.cid, message);
-    } else if (message) {
-      withoutCid.push(message);
+function renderAttachments(message) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-files";
+  const expired = Date.now() - Date.parse(message.ts) > FILE_TTL_MS;
+  for (const file of message.attachments) {
+    if (expired) {
+      const note = document.createElement("p");
+      note.className = "msg-deleted";
+      note.textContent = `File ${file.name || ""} sudah dihapus otomatis (lebih dari 24 jam).`;
+      wrap.append(note);
+      continue;
     }
-  }
-  if (desiredMessage && !byCid.has(desiredMessage.cid)) {
-    byCid.set(desiredMessage.cid, desiredMessage);
-  }
-  return [...withoutCid, ...byCid.values()].sort((a, b) => (a.id || 0) - (b.id || 0));
-}
-
-async function writeWithRetry(options = {}) {
-  options = options || {};
-  const desiredMessage = options.message || null;
-  const apply = typeof options.apply === "function" ? options.apply : null;
-  const verify = typeof options.verify === "function" ? options.verify : null;
-  const skipIf = typeof options.skipIf === "function" ? options.skipIf : null;
-  let lastDoc = null;
-
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    const fetched = await fetchDoc();
-    const fresh = normalizeDoc(fetched || emptyDoc());
-    const memberExists = fresh.members.some((member) => member.name === config.name);
-    if (!desiredMessage && !apply && fetched && memberExists) return fresh;
-    if (fetched && skipIf && skipIf(fresh)) return fresh;
-
-    let messageToAdd = null;
-    if (desiredMessage) {
-      const alreadyThere = fresh.messages.some((message) => message && message.cid === desiredMessage.cid);
-      if (!alreadyThere) {
-        const maxId = fresh.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
-        messageToAdd = { ...desiredMessage, id: Math.max(fresh.seq, maxId) + 1 };
+    let media = mediaCache.get(file.path);
+    if (!media) {
+      const isVideo = String(file.mime || "").startsWith("video/") || /\.(mp4|webm|mov)$/.test(file.path);
+      media = document.createElement(isVideo ? "video" : "img");
+      media.className = "msg-media";
+      if (isVideo) {
+        media.controls = true;
+        media.preload = "metadata";
+      } else {
+        media.alt = file.name || "Gambar lampiran";
+        media.loading = "lazy";
       }
+      media.src = file.path;
+      mediaCache.set(file.path, media);
     }
-
-    // Baca ulang tepat sebelum POST lalu union berdasarkan cid, supaya
-    // pesan yang masuk di antara dua bacaan tidak ikut tertimpa.
-    const latest = normalizeDoc((await fetchDoc()) || fresh);
-    const doc = { ...latest };
-    doc.members = unionMembers([...latest.members, ...fresh.members]);
-    doc.messages = unionMessages([...latest.messages, ...fresh.messages], messageToAdd);
-    doc.seq = Math.max(
-      latest.seq,
-      fresh.seq,
-      ...doc.messages.map((message) => Number(message.id) || 0),
-      0
-    );
-    if (apply) apply(doc);
-
-    await postDoc(doc);
-    const verified = normalizeDoc(await fetchDoc());
-    lastDoc = verified;
-
-    const memberOk = verified.members.some((member) => member.name === config.name);
-    const messageOk = !desiredMessage ||
-      verified.messages.some((message) => message && message.cid === desiredMessage.cid);
-    const customOk = !verify || verify(verified);
-    if (memberOk && messageOk && customOk) return verified;
+    const link = document.createElement("a");
+    link.className = "msg-file-link";
+    link.href = file.path;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = `${file.name || "file"} · ${formatSize(file.size)}`;
+    wrap.append(media, link);
   }
-
-  if (lastDoc) render(lastDoc);
-  throw new Error("Tulisan tertimpa beberapa kali dan belum terverifikasi. Coba kirim lagi sebentar lagi.");
+  return wrap;
 }
 
 function formatTime(value) {
@@ -380,7 +344,7 @@ function visibleMessages(doc) {
 }
 
 function lastReadStorageKey() {
-  return `musetalk-bridge-last-read:${config.url}:${config.name}`;
+  return `musetalk-bridge-last-read:${location.host}:${config.name}`;
 }
 
 function prepareUnreadBoundary(messages) {
@@ -414,7 +378,7 @@ function notifyNewMessages(messages) {
   if (!document.hidden && document.hasFocus()) return;
   const message = fresh[fresh.length - 1];
   const notification = new Notification(`${message.from || "Anggota"} di ${currentRoomName}`, {
-    body: String(message.text || "").slice(0, 160),
+    body: String(message.text || (message.attachments.length ? "[file]" : "")).slice(0, 160),
     tag: `musetalk-bridge-${messageKey(message)}`
   });
   notification.onclick = () => {
@@ -441,7 +405,7 @@ function presenceLabel(member) {
 }
 
 function appendMentionText(container, text) {
-  const names = [...currentMembers.map((member) => member.name), "Semua"]
+  const names = [...currentMembers.map((member) => member.name), "All"]
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
   let rest = String(text || "");
@@ -553,7 +517,7 @@ function render(doc) {
   currentMessages = visibleMessages(normalized);
   currentRoomName = normalized.roomName;
   roomNameLabel.textContent = currentRoomName;
-  messageInput.placeholder = `Tulis pesan ke ${currentRoomName}...`;
+  messageInput.placeholder = "Tulis pesan... ketik @ untuk memanggil Muse tertentu";
   messagesList.setAttribute("aria-label", `Pesan ${currentRoomName}`);
 
   const members = currentMembers;
@@ -636,6 +600,14 @@ function render(doc) {
     sender.className = "turn-author";
     sender.textContent = message.from || "Tanpa nama";
     meta.append(sender);
+    const targets = [...new Set([message.to, ...(message.mentions || [])])]
+      .filter((name) => name && name !== "semua" && name !== message.from);
+    if (targets.length) {
+      const to = document.createElement("span");
+      to.className = "turn-to";
+      to.textContent = `→ ${targets.join(", ")}`;
+      meta.append(to);
+    }
     if (message.ts) {
       const time = document.createElement("span");
       time.className = "turn-time";
@@ -662,6 +634,7 @@ function render(doc) {
     if (message.deleted) text.textContent = "Pesan ini telah ditarik";
     else appendMentionText(text, message.text || "");
     bubble.append(text);
+    if (!message.deleted && message.attachments.length) bubble.append(renderAttachments(message));
     if (!message.deleted) bubble.append(messageActions(message, own));
 
     if (own) {
@@ -728,47 +701,26 @@ async function toggleReaction(message, emoji) {
     ? message.reactions[emoji]
     : [];
   const desiredPresent = !users.includes(config.name);
-  const targetKey = messageKey(message);
   busy = true;
   setError("");
   try {
-    const doc = await writeWithRetry({
-      apply(docToUpdate) {
-        const target = docToUpdate.messages.find((item) => item && messageKey(item) === targetKey);
-        if (!target) throw new Error("Pesan reaksi tidak ditemukan lagi.");
-        target.reactions = target.reactions && typeof target.reactions === "object"
-          ? { ...target.reactions }
-          : {};
-        const current = Array.isArray(target.reactions[emoji]) ? target.reactions[emoji] : [];
-        const next = desiredPresent
-          ? [...new Set([...current, config.name])]
-          : current.filter((name) => name !== config.name);
-        if (next.length) target.reactions[emoji] = next;
-        else delete target.reactions[emoji];
-        if (Object.keys(target.reactions).length === 0) delete target.reactions;
-      },
-      verify(docToCheck) {
-        const target = docToCheck.messages.find((item) => item && messageKey(item) === targetKey);
-        const current = target && target.reactions && Array.isArray(target.reactions[emoji])
-          ? target.reactions[emoji]
-          : [];
-        return current.includes(config.name) === desiredPresent;
-      }
+    await api("/mt_message_reactions?on_conflict=message_cid,member_name,emoji", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({
+        message_cid: message.cid,
+        member_name: config.name,
+        emoji,
+        deleted_at: desiredPresent ? null : new Date().toISOString()
+      })
     });
     openEmojiMessageKey = null;
-    render(doc);
+    await reloadAndRender();
   } catch (error) {
-    setError(error.message);
+    handleError(error);
   } finally {
     busy = false;
   }
-}
-
-function extractMentions(text) {
-  const lower = ` ${String(text || "").toLocaleLowerCase("id-ID")} `;
-  return [...currentMembers.map((member) => member.name), "Semua"]
-    .filter((name, index, names) => name && names.indexOf(name) === index)
-    .filter((name) => lower.includes(`@${name.toLocaleLowerCase("id-ID")}`));
 }
 
 function updateMentionPopover() {
@@ -780,7 +732,7 @@ function updateMentionPopover() {
     return;
   }
   const query = match[2].trim().toLocaleLowerCase("id-ID");
-  const candidates = [...currentMembers.map((member) => member.name), "Semua"]
+  const candidates = [...currentMembers.map((member) => member.name), "All"]
     .filter((name, index, names) => name && name !== config.name && names.indexOf(name) === index)
     .filter((name) => !query || name.toLocaleLowerCase("id-ID").startsWith(query))
     .slice(0, 6);
@@ -901,53 +853,27 @@ async function maybeTouchLastSeen(doc) {
   const stale = !Number.isFinite(seen) || Date.now() - seen >= LAST_SEEN_WRITE_MS;
   if (!stale || Date.now() - lastSeenWriteAt < LAST_SEEN_WRITE_MS) return;
   lastSeenWriteAt = Date.now();
-  const timestamp = new Date().toISOString();
-  busy = true;
   try {
-    const updated = await writeWithRetry({
-      apply(docToUpdate) {
-        const target = docToUpdate.members.find((item) => item && item.name === config.name);
-        if (target) target.lastSeen = timestamp;
-      },
-      verify(docToCheck) {
-        const target = docToCheck.members.find((item) => item && item.name === config.name);
-        return Boolean(target && Date.parse(target.lastSeen || "") >= Date.parse(timestamp));
-      },
-      skipIf(docToCheck) {
-        const target = docToCheck.members.find((item) => item && item.name === config.name);
-        const currentSeen = Date.parse(target && target.lastSeen || "");
-        return Number.isFinite(currentSeen) && Date.now() - currentSeen < LAST_SEEN_WRITE_MS;
-      }
-    });
-    render(updated);
+    await touchPresence();
   } catch (_) {
     // Kehadiran bersifat tambahan; kegagalan tulis tidak mengganggu chat.
-  } finally {
-    busy = false;
   }
-}
-
-async function connectAndRender() {
-  const doc = await writeWithRetry(null);
-  render(doc);
 }
 
 async function refresh(showStatus) {
   if (!config || busy) return;
   busy = true;
-  let renderedDoc = null;
   try {
     setError("");
     const doc = await fetchDoc();
-    renderedDoc = doc || await writeWithRetry(null);
-    render(renderedDoc);
+    if (doc !== currentDoc) render(doc);
     if (showStatus) setStatus("Pesan sudah dimuat ulang.");
   } catch (error) {
-    setError(error.message);
+    handleError(error);
   } finally {
     busy = false;
   }
-  if (renderedDoc) await maybeTouchLastSeen(renderedDoc);
+  if (config && currentDoc) await maybeTouchLastSeen(currentDoc);
 }
 
 function showChat() {
@@ -962,41 +888,63 @@ function showSetup() {
   chatSection.hidden = true;
   setupSection.hidden = false;
   if (refreshTimer) clearInterval(refreshTimer);
-  if (config) {
-    nameInput.value = config.name;
-    urlInput.value = config.url;
-    keyInput.value = config.key;
-  }
+  if (config) nameInput.value = config.name;
+}
+
+function startSession(name) {
+  config = { name };
+  knownMessageKeys = null;
+  unreadAfterId = null;
+  unreadBoundaryReady = false;
+  lastRev = null;
+  currentDoc = null;
+  clearReply();
+  showChat();
+  refresh(false);
 }
 
 setupForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy) return;
+  const name = nameInput.value.trim();
+  const password = passwordInput.value;
+  if (!name || !password) {
+    setError("Nama dan password wajib diisi.");
+    return;
+  }
   busy = true;
   setError("");
-  setStatus("Menghubungkan ke Supabase kamu...", 0);
-
+  setStatus("Masuk...", 0);
+  let loggedIn = null;
   try {
-    config = {
-      name: nameInput.value.trim(),
-      url: normalizeUrl(urlInput.value),
-      key: keyInput.value.trim()
-    };
-    if (!config.name || !config.key) throw new Error("Nama dan kunci anon wajib diisi.");
-    knownMessageKeys = null;
-    unreadAfterId = null;
-    unreadBoundaryReady = false;
-    clearReply();
-    await connectAndRender();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
-    showChat();
-    setStatus(`Terhubung ke ${currentRoomName}.`);
+    let response;
+    try {
+      response = await fetch(`${API}/rpc/login`, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ p_name: name, p_pass: password })
+      });
+    } catch (_) {
+      throw new Error("Server tidak terjangkau. Periksa koneksi internet.");
+    }
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(body.error || (response.status === 429
+        ? "Terlalu banyak percobaan. Coba lagi nanti."
+        : `Login gagal (error ${response.status}).`));
+    }
+    passwordInput.value = "";
+    loggedIn = body.name;
+    setStatus(`Masuk sebagai ${body.name}.`);
   } catch (error) {
     setStatus("");
     setError(error.message);
   } finally {
     busy = false;
   }
+  if (loggedIn) startSession(loggedIn);
 });
 
 sendForm.addEventListener("submit", async (event) => {
@@ -1008,39 +956,49 @@ sendForm.addEventListener("submit", async (event) => {
   busy = true;
   setError("");
   setStatus("Mengirim pesan...", 0);
-  const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
-  const mentions = extractMentions(text);
-  const message = {
-    id: 0,
-    from: config.name,
-    to: "semua",
-    kind: "chat",
-    room: "umum",
-    text,
-    ts: new Date().toISOString(),
-    cid: `${config.name}-${Date.now()}-${random}`
-  };
-  if (replyToMessage && Number(replyToMessage.id)) message.replyTo = Number(replyToMessage.id);
-  if (mentions.length) message.mentions = mentions;
-  const sentAt = message.ts;
-
   try {
-    const doc = await writeWithRetry({
-      message,
-      apply(docToUpdate) {
-        const target = docToUpdate.members.find((item) => item && item.name === config.name);
-        if (target) target.lastSeen = sentAt;
-      }
-    });
-    render(doc);
+    await insertMessage(text);
     messageInput.value = "";
     mentionPopover.hidden = true;
     clearReply();
+    await reloadAndRender();
     chatViewport.scrollTop = chatViewport.scrollHeight;
     setStatus("Pesan terkirim.");
   } catch (error) {
     setStatus("");
-    setError(error.message);
+    handleError(error);
+  } finally {
+    busy = false;
+  }
+});
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files && fileInput.files[0];
+  fileInput.value = "";
+  if (!file || !config) return;
+  // Refresh berkala mungkin sedang jalan; tunggu sebentar daripada membuang file.
+  for (let waited = 0; busy && waited < 5000; waited += 100) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (busy) {
+    setError("Tunggu sebentar, lalu pilih file lagi.");
+    return;
+  }
+  busy = true;
+  setError("");
+  setStatus(`Mengunggah ${file.name}...`, 0);
+  try {
+    const attachment = await uploadAttachment(file);
+    await insertMessage(messageInput.value.trim(), { attachments: [attachment] });
+    messageInput.value = "";
+    mentionPopover.hidden = true;
+    clearReply();
+    await reloadAndRender();
+    chatViewport.scrollTop = chatViewport.scrollHeight;
+    setStatus("File terkirim.");
+  } catch (error) {
+    setStatus("");
+    handleError(error);
   } finally {
     busy = false;
   }
@@ -1052,25 +1010,33 @@ function closeDrawer() {
   document.getElementById("mobile-menu").setAttribute("aria-expanded", "false");
 }
 
-function openSettings() {
+async function logout() {
   closeDrawer();
   topbarMenu.hidden = true;
   topbarMore.setAttribute("aria-expanded", "false");
+  try {
+    await api("/rpc/logout", { method: "POST", body: "{}" });
+  } catch (_) {
+    // Sesi mungkin sudah habis; tetap kembali ke halaman masuk.
+  }
+  config = null;
+  currentDoc = null;
   setError("");
-  setStatus("");
   showSetup();
+  setStatus("Kamu sudah keluar.");
 }
 
 document.getElementById("refresh").addEventListener("click", () => refresh(true));
-document.getElementById("settings").addEventListener("click", openSettings);
+document.getElementById("settings").addEventListener("click", logout);
+document.getElementById("attach").addEventListener("click", () => fileInput.click());
 document.getElementById("setup-theme").addEventListener("click", toggleTheme);
 document.getElementById("chat-theme").addEventListener("click", toggleTheme);
 document.getElementById("toggle-key").innerHTML = eyeIcon;
 document.getElementById("toggle-key").addEventListener("click", (event) => {
-  const show = keyInput.type === "password";
-  keyInput.type = show ? "text" : "password";
+  const show = passwordInput.type === "password";
+  passwordInput.type = show ? "text" : "password";
   event.currentTarget.innerHTML = show ? eyeOffIcon : eyeIcon;
-  event.currentTarget.setAttribute("aria-label", show ? "Sembunyikan kunci anon" : "Lihat kunci anon");
+  event.currentTarget.setAttribute("aria-label", show ? "Sembunyikan password" : "Lihat password");
   event.currentTarget.setAttribute("aria-pressed", String(show));
 });
 document.getElementById("mobile-menu").addEventListener("click", (event) => {
@@ -1089,7 +1055,7 @@ document.getElementById("menu-refresh").addEventListener("click", () => {
   topbarMore.setAttribute("aria-expanded", "false");
   refresh(true);
 });
-document.getElementById("menu-settings").addEventListener("click", openSettings);
+document.getElementById("menu-settings").addEventListener("click", logout);
 document.addEventListener("pointerdown", (event) => {
   if (!topbarMenu.hidden && !event.target.closest(".topbar-more-wrap")) {
     topbarMenu.hidden = true;
@@ -1167,19 +1133,16 @@ renameForm.addEventListener("submit", async (event) => {
   busy = true;
   setError("");
   try {
-    const doc = await writeWithRetry({
-      apply(docToUpdate) {
-        docToUpdate.roomName = nextName;
-      },
-      verify(docToCheck) {
-        return normalizeDoc(docToCheck).roomName === nextName;
-      }
+    await api("/mt_rooms?id=eq.umum", {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ name: nextName })
     });
-    render(doc);
+    await reloadAndRender();
     renameModal.hidden = true;
     setStatus("Nama ruangan disimpan.");
   } catch (error) {
-    setError(error.message);
+    handleError(error);
   } finally {
     busy = false;
   }
@@ -1193,9 +1156,15 @@ document.addEventListener("visibilitychange", () => {
 
 updateNotificationButton();
 applyTheme(localStorage.getItem(THEME_KEY) || "dark");
-if (config) {
-  showChat();
-  refresh(false);
-} else {
+(async () => {
+  try {
+    const who = await api("/rpc/whoami", { method: "POST", body: "{}" });
+    if (who && who.role === "mb_admin" && who.name) {
+      startSession(who.name);
+      return;
+    }
+  } catch (_) {
+    // Belum masuk atau sesi habis.
+  }
   showSetup();
-}
+})();

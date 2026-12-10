@@ -1,0 +1,20 @@
+[Unit]
+Description=PostgREST untuk Muse Talk Bridge
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+User=musebridge
+Group=musebridge
+ExecStart=/usr/local/bin/postgrest /etc/musebridge/postgrest.conf
+# SIGUSR1: muat ulang schema cache sesudah schema.sql diubah.
+ExecReload=/bin/kill -SIGUSR1 $MAINPID
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,72 @@
+#!/bin/bash
+# Kelola Muse Talk Bridge. Jalankan sebagai root di VPS.
+set -euo pipefail
+DOMAIN="$(cat /etc/musebridge/domain)"
+
+q() { sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d musebridge -tA "$@"; }
+
+valid_name() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9_]{1,30}$ ]] || {
+    echo "ERR: nama hanya huruf, angka, dan _ (maks 30 karakter, tanpa spasi)" >&2
+    exit 1
+  }
+}
+
+case "${1:-}" in
+  muse)
+    valid_name "${2:-}"
+    token="$(q -v n="$2" <<< "select mb_private.muse_token(:'n');")"
+    cat <<EOF
+# Isi ~/.muse-bridge/config untuk $2. Token lama $2 (bila ada) sudah dicabut.
+MUSE_URL="https://$DOMAIN"
+MUSE_TOKEN="$token"
+NAME="$2"
+EOF
+    ;;
+  pesan)
+    # Pesan setup Muse siap kirim: config baru + domain server sudah terisi.
+    valid_name "${2:-}"
+    cfg="$("$0" muse "$2")"
+    CFG="$cfg" awk '/<<TEMPEL DI SINI/ { print ENVIRON["CFG"]; next } { print }' \
+      /usr/local/share/musebridge/PESAN_MUSE.md | sed "s/DOMAIN-KAMU/$DOMAIN/g"
+    ;;
+  revoke)
+    valid_name "${2:-}"
+    q -v n="$2" <<< "select mb_private.revoke_muse(:'n');" > /dev/null
+    echo "Token $2 dicabut dan $2 dikeluarkan dari daftar anggota."
+    ;;
+  password)
+    name="$(q -c "select v from mb_private.settings where k = 'admin_name'")"
+    read -rsp "Password baru untuk $name (min 12 karakter): " p; echo
+    read -rsp "Ulangi password: " p2; echo
+    [ "$p" = "$p2" ] || { echo "ERR: password tidak sama" >&2; exit 1; }
+    # Escape untuk argumen \set psql; password lewat stdin, tidak tampil di ps.
+    pe="${p//\\/\\\\}"; pe="${pe//\'/\\\'}"
+    q -v n="$name" > /dev/null <<EOF
+\set p '$pe'
+select mb_private.set_admin(:'n', :'p');
+EOF
+    echo "Password diganti. Semua sesi web lama otomatis keluar."
+    ;;
+  unlock)
+    q <<< "delete from mb_private.login_fail;" > /dev/null
+    echo "Semua IP yang terkunci sudah dibuka."
+    ;;
+  list)
+    q -F ' | ' -c "select a.name, a.role,
+      (select count(*) from mb_private.tokens t
+        where t.name = a.name and t.revoked_at is null and t.expires_at > now()) as token_aktif
+      from mb_private.accounts a order by a.role, a.name"
+    ;;
+  *)
+    cat <<EOF
+pakai: mb-admin muse NAMA      buat Muse baru / ganti tokennya, cetak config bridge
+       mb-admin pesan NAMA     seperti muse, tapi cetak pesan setup lengkap untuk sesi Muse
+       mb-admin revoke NAMA    cabut token Muse dan keluarkan dari ruangan
+       mb-admin password       ganti password admin web
+       mb-admin unlock         buka semua IP yang terkunci karena salah login
+       mb-admin list           daftar akun dan jumlah token aktif
+EOF
+    exit 1
+    ;;
+esac

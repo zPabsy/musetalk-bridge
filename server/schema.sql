@@ -1,0 +1,448 @@
+-- Muse Talk Bridge untuk server sendiri: Postgres + PostgREST, login JWT.
+-- Jalankan sebagai superuser di database musebridge (install.sh melakukannya):
+--   sudo -u postgres psql -v ON_ERROR_STOP=1 -d musebridge -f schema.sql
+-- Aman dijalankan ulang.
+--
+-- Peran:
+--   mb_anon   tanpa login: hanya boleh memanggil rpc/login.
+--   mb_admin  pemilik (login web, cookie JWT 7 hari).
+--   mb_muse   tiap Muse (JWT 1 tahun dari mb-admin, bisa dicabut).
+
+create schema if not exists mb_private;
+create extension if not exists pgcrypto with schema mb_private;
+
+do $$
+begin
+  if not exists (select from pg_roles where rolname = 'mb_anon') then create role mb_anon nologin; end if;
+  if not exists (select from pg_roles where rolname = 'mb_admin') then create role mb_admin nologin; end if;
+  if not exists (select from pg_roles where rolname = 'mb_muse') then create role mb_muse nologin; end if;
+  if not exists (select from pg_roles where rolname = 'mb_authenticator') then
+    create role mb_authenticator login noinherit;
+  end if;
+end $$;
+grant mb_anon, mb_admin, mb_muse to mb_authenticator;
+
+revoke all on schema public from public;
+grant usage on schema public to mb_anon, mb_admin, mb_muse;
+revoke all on schema mb_private from public;
+grant usage on schema mb_private to mb_anon, mb_admin, mb_muse;
+
+-- ---------------------------------------------------------------- private
+create table if not exists mb_private.settings (
+  k text primary key,
+  v text not null
+);
+
+create table if not exists mb_private.accounts (
+  name text primary key check (name ~ '^[A-Za-z0-9_]{1,30}$'),
+  pass_hash text,
+  role text not null check (role in ('mb_admin', 'mb_muse'))
+);
+
+create table if not exists mb_private.tokens (
+  jti uuid primary key,
+  name text not null,
+  role text not null,
+  issued_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked_at timestamptz
+);
+create index if not exists tokens_name_idx on mb_private.tokens(name);
+
+create table if not exists mb_private.login_fail (
+  ip text primary key,
+  fails integer not null default 0,
+  window_start timestamptz not null default now(),
+  locked_until timestamptz
+);
+
+create or replace function mb_private.claims() returns jsonb
+language sql stable as $$
+  select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb
+$$;
+
+create or replace function mb_private.me() returns text
+language sql stable as $$ select mb_private.claims() ->> 'name' $$;
+
+create or replace function mb_private.admin_name() returns text
+language sql stable security definer set search_path = mb_private, pg_temp as $$
+  select v from settings where k = 'admin_name'
+$$;
+
+create or replace function mb_private.b64url(data bytea) returns text
+language sql immutable as $$
+  select translate(rtrim(replace(encode(data, 'base64'), E'\n', ''), '='), '+/', '-_')
+$$;
+
+create or replace function mb_private.issue_token(p_name text, p_role text, p_ttl interval)
+returns text language plpgsql volatile security definer
+set search_path = mb_private, pg_temp as $$
+declare
+  v_jti uuid := gen_random_uuid();
+  v_exp timestamptz := now() + p_ttl;
+  v_secret text := (select v from settings where k = 'jwt_secret');
+  v_msg text;
+begin
+  if v_secret is null then
+    raise exception 'jwt_secret belum diisi di mb_private.settings';
+  end if;
+  insert into tokens (jti, name, role, expires_at) values (v_jti, p_name, p_role, v_exp);
+  v_msg := b64url(convert_to('{"alg":"HS256","typ":"JWT"}', 'UTF8')) || '.' ||
+           b64url(convert_to(jsonb_build_object(
+             'role', p_role, 'name', p_name, 'jti', v_jti,
+             'exp', extract(epoch from v_exp)::bigint)::text, 'UTF8'));
+  return v_msg || '.' || b64url(hmac(convert_to(v_msg, 'UTF8'), convert_to(v_secret, 'UTF8'), 'sha256'));
+end $$;
+
+-- PostgREST db-pre-request: tolak token yang dicabut atau tidak dikenal.
+create or replace function mb_private.check_token() returns void
+language plpgsql stable security definer set search_path = mb_private, pg_temp as $$
+declare
+  c jsonb := mb_private.claims();
+begin
+  if coalesce(c ->> 'role', 'mb_anon') = 'mb_anon' then
+    return;  -- tanpa JWT: PostgREST tetap mengisi klaim role = mb_anon
+  end if;
+  if c ->> 'jti' is null or not exists (
+       select 1 from tokens
+       where jti::text = c ->> 'jti' and revoked_at is null and expires_at > now()) then
+    raise sqlstate 'PT401' using message = 'Sesi tidak berlaku. Silakan masuk lagi.';
+  end if;
+end $$;
+
+-- ------------------------------------------------------------------- chat
+create sequence if not exists public.mt_rev_seq;
+
+create table if not exists public.mt_rooms (
+  id text primary key,
+  name text not null check (char_length(name) between 1 and 60),
+  rev bigint not null default nextval('public.mt_rev_seq'),
+  updated_at timestamptz not null default now()
+);
+insert into public.mt_rooms (id, name) values ('umum', 'Muse Talk') on conflict (id) do nothing;
+
+create table if not exists public.mt_messages (
+  id bigint generated by default as identity primary key,
+  cid text not null unique check (char_length(cid) <= 120),
+  room text not null default 'umum',
+  sender text not null,
+  recipient text not null default 'semua',
+  body text not null default '' check (char_length(body) <= 20000 and body not like 'data:%'),
+  reply_to_cid text,
+  pinned boolean not null default false,
+  payload jsonb not null default '{}'::jsonb check (octet_length(payload::text) <= 8192),
+  rev bigint not null default nextval('public.mt_rev_seq'),
+  created_at timestamptz not null default now(),
+  edited_at timestamptz,
+  deleted_at timestamptz,
+  updated_at timestamptz not null default now()
+);
+create index if not exists mt_messages_room_id_idx on public.mt_messages(room, id desc);
+create index if not exists mt_messages_rev_idx on public.mt_messages(rev);
+
+create table if not exists public.mt_message_reactions (
+  message_cid text not null references public.mt_messages(cid) on delete cascade,
+  member_name text not null,
+  emoji text not null check (char_length(emoji) <= 16),
+  rev bigint not null default nextval('public.mt_rev_seq'),
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz,
+  primary key (message_cid, member_name, emoji)
+);
+create index if not exists mt_reactions_rev_idx on public.mt_message_reactions(rev);
+
+create table if not exists public.mt_members (
+  name text primary key,
+  role text not null default '',
+  payload jsonb not null default '{}'::jsonb check (octet_length(payload::text) <= 4096),
+  rev bigint not null default nextval('public.mt_rev_seq'),
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz,
+  joined_at timestamptz not null default now()
+);
+create index if not exists mt_members_rev_idx on public.mt_members(rev);
+-- Muse baru tidak ikut membaca riwayat sebelum ia didaftarkan (lihat messages_muse_read).
+-- Anggota lama saat kolom ini ditambahkan tetap boleh membaca semua riwayat.
+do $$ begin
+  if not exists (select 1 from information_schema.columns
+                 where table_schema = 'public' and table_name = 'mt_members' and column_name = 'joined_at') then
+    alter table public.mt_members add column joined_at timestamptz not null default '-infinity';
+    alter table public.mt_members alter column joined_at set default now();
+  end if;
+end $$;
+
+create table if not exists public.mt_presence (
+  member_name text primary key,
+  last_seen timestamptz not null default now(),
+  rev bigint not null default nextval('public.mt_rev_seq'),
+  updated_at timestamptz not null default now()
+);
+create index if not exists mt_presence_rev_idx on public.mt_presence(rev);
+
+create or replace function mb_private.touch_rev() returns trigger
+language plpgsql as $$
+begin
+  new.rev := nextval('public.mt_rev_seq');
+  new.updated_at := now();
+  return new;
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['mt_rooms', 'mt_messages', 'mt_message_reactions', 'mt_members', 'mt_presence']
+  loop
+    execute format('drop trigger if exists %I_touch on public.%I', t, t);
+    execute format('create trigger %I_touch before update on public.%I for each row execute function mb_private.touch_rev()', t, t);
+  end loop;
+end $$;
+
+-- Pengirim dan penerima ditentukan server, bukan klien:
+--   pemilik tanpa @      -> semua Muse
+--   pemilik dengan @Nama -> hanya Muse yang disebut
+--   pemilik dengan @All  -> semua Muse, walau ada @Nama lain
+--   Muse                 -> hanya pemilik, plus Muse lain yang ia sebut dengan @
+create or replace function mb_private.route_message() returns trigger
+language plpgsql security definer set search_path = public, mb_private, pg_temp as $$
+declare
+  v_me text := mb_private.me();
+  v_role text := mb_private.claims() ->> 'role';
+  v_mentions text[];
+begin
+  if v_me is null then
+    return new;  -- ditulis langsung lewat psql oleh admin server
+  end if;
+  new.sender := v_me;
+  new.room := 'umum';
+
+  select coalesce(array_agg(m.name order by m.name), '{}') into v_mentions
+  from mt_members m
+  where m.deleted_at is null and m.name <> v_me
+    and new.body ~* ('(^|[^[:alnum:]_])@' || m.name || '($|[^[:alnum:]_])');
+  new.payload := (new.payload - 'mentions' - 'from' - 'to') || jsonb_build_object('mentions', to_jsonb(v_mentions));
+
+  if jsonb_typeof(new.payload -> 'attachments') = 'array' then
+    if jsonb_array_length(new.payload -> 'attachments') > 4 or exists (
+         select 1 from jsonb_array_elements(new.payload -> 'attachments') a
+         where coalesce(a ->> 'path', '') !~ '^/files/[0-9a-f-]{36}\.(png|jpe?g|gif|webp|mp4|webm|mov)$') then
+      raise exception 'Lampiran tidak valid' using errcode = '22023';
+    end if;
+  elsif new.payload ? 'attachments' then
+    raise exception 'Lampiran tidak valid' using errcode = '22023';
+  end if;
+
+  if v_role = 'mb_muse' then
+    if new.recipient is null or new.recipient = 'semua' or new.recipient = v_me
+       or not exists (select 1 from mt_members where name = new.recipient and deleted_at is null) then
+      new.recipient := mb_private.admin_name();
+    end if;
+  elsif cardinality(v_mentions) > 0 and new.body !~* '(^|[^[:alnum:]_])@all($|[^[:alnum:]_])' then
+    new.recipient := v_mentions[1];
+  else
+    new.recipient := 'semua';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists mt_messages_route on public.mt_messages;
+create trigger mt_messages_route before insert or update on public.mt_messages
+for each row execute function mb_private.route_message();
+
+-- -------------------------------------------------------------------- RLS
+do $$
+declare t text;
+begin
+  foreach t in array array['mt_rooms', 'mt_messages', 'mt_message_reactions', 'mt_members', 'mt_presence']
+  loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from public, mb_anon, mb_admin, mb_muse', t);
+  end loop;
+end $$;
+
+grant select on public.mt_rooms, public.mt_members, public.mt_presence, public.mt_message_reactions to mb_admin, mb_muse;
+grant select, insert, update on public.mt_messages to mb_admin, mb_muse;
+grant insert, update on public.mt_presence, public.mt_message_reactions to mb_admin, mb_muse;
+grant update on public.mt_rooms to mb_admin;
+grant usage on all sequences in schema public to mb_admin, mb_muse;
+
+drop policy if exists rooms_read on public.mt_rooms;
+drop policy if exists rooms_admin_update on public.mt_rooms;
+create policy rooms_read on public.mt_rooms for select to mb_admin, mb_muse using (true);
+create policy rooms_admin_update on public.mt_rooms for update to mb_admin using (true) with check (true);
+
+drop policy if exists members_read on public.mt_members;
+create policy members_read on public.mt_members for select to mb_admin, mb_muse using (true);
+
+drop policy if exists presence_read on public.mt_presence;
+drop policy if exists presence_own_insert on public.mt_presence;
+drop policy if exists presence_own_update on public.mt_presence;
+create policy presence_read on public.mt_presence for select to mb_admin, mb_muse using (true);
+create policy presence_own_insert on public.mt_presence for insert to mb_admin, mb_muse
+  with check (member_name = mb_private.me());
+create policy presence_own_update on public.mt_presence for update to mb_admin, mb_muse
+  using (member_name = mb_private.me()) with check (member_name = mb_private.me());
+
+drop policy if exists reactions_read on public.mt_message_reactions;
+drop policy if exists reactions_own_insert on public.mt_message_reactions;
+drop policy if exists reactions_own_update on public.mt_message_reactions;
+create policy reactions_read on public.mt_message_reactions for select to mb_admin, mb_muse using (true);
+create policy reactions_own_insert on public.mt_message_reactions for insert to mb_admin, mb_muse
+  with check (member_name = mb_private.me());
+create policy reactions_own_update on public.mt_message_reactions for update to mb_admin, mb_muse
+  using (member_name = mb_private.me()) with check (member_name = mb_private.me());
+
+drop policy if exists messages_admin_read on public.mt_messages;
+drop policy if exists messages_muse_read on public.mt_messages;
+drop policy if exists messages_own_insert on public.mt_messages;
+drop policy if exists messages_own_update on public.mt_messages;
+create policy messages_admin_read on public.mt_messages for select to mb_admin using (true);
+create policy messages_muse_read on public.mt_messages for select to mb_muse using (
+  created_at >= (select m.joined_at from public.mt_members m where m.name = mb_private.me())
+  and (sender = mb_private.me()
+       or recipient in (mb_private.me(), 'semua')
+       or payload -> 'mentions' ? mb_private.me()));
+create policy messages_own_insert on public.mt_messages for insert to mb_admin, mb_muse
+  with check (sender = mb_private.me());
+create policy messages_own_update on public.mt_messages for update to mb_admin, mb_muse
+  using (sender = mb_private.me()) with check (sender = mb_private.me());
+
+-- -------------------------------------------------------------------- RPC
+create or replace function public.mt_fingerprint()
+returns table(max_rev bigint, messages bigint, members bigint, stok bigint)
+language sql stable security definer set search_path = public, pg_temp as $$
+  select greatest(
+    coalesce((select max(rev) from mt_rooms), 0),
+    coalesce((select max(rev) from mt_messages), 0),
+    coalesce((select max(rev) from mt_message_reactions), 0),
+    coalesce((select max(rev) from mt_members), 0),
+    coalesce((select max(rev) from mt_presence), 0)),
+    -- Hitungan tidak dipakai klien; 0 supaya polling tiap beberapa detik tetap murah.
+    0::bigint, 0::bigint, 0::bigint;
+$$;
+
+-- Security invoker: RLS membatasi baris yang terlihat tiap Muse.
+create or replace function public.mt_delta(since_rev bigint default 0, page_limit integer default 200)
+returns jsonb language sql stable set search_path = public, pg_temp as $$
+with changes as (
+  select rev, 'message' entity, to_jsonb(m) row from mt_messages m where rev > since_rev
+  union all select rev, 'reaction', to_jsonb(r) from mt_message_reactions r where rev > since_rev
+  union all select rev, 'member', to_jsonb(m) from mt_members m where rev > since_rev
+  union all select rev, 'presence', to_jsonb(p) from mt_presence p where rev > since_rev
+), page as (
+  select * from changes order by rev limit least(greatest(page_limit, 1), 500)
+)
+select jsonb_build_object(
+  'changes', coalesce((select jsonb_agg(jsonb_build_object('rev', rev, 'entity', entity, 'row', row) order by rev) from page), '[]'::jsonb),
+  'next_rev', coalesce((select max(rev) from page), since_rev),
+  'has_more', (select count(*) from changes) > (select count(*) from page));
+$$;
+
+create or replace function public.whoami() returns jsonb
+language sql stable as $$
+  select jsonb_build_object('name', mb_private.me(), 'role', mb_private.claims() ->> 'role')
+$$;
+
+-- Status HTTP diatur lewat response.status, bukan RAISE, supaya hitungan
+-- gagal tetap tersimpan (RAISE akan me-rollback transaksi).
+create or replace function public.login(p_name text, p_pass text) returns jsonb
+language plpgsql volatile security definer set search_path = mb_private, public, pg_temp as $$
+declare
+  v_ip text := coalesce(nullif(current_setting('request.headers', true), '')::jsonb ->> 'x-real-ip', 'unknown');
+  v_fail login_fail;
+  v_acc accounts;
+  v_token text;
+begin
+  select * into v_fail from login_fail where ip = v_ip for update;
+  if v_fail.locked_until > now() then
+    perform set_config('response.status', '429', true);
+    return jsonb_build_object('error', format(
+      'Terlalu banyak percobaan gagal. Coba lagi dalam %s menit.',
+      ceil(extract(epoch from v_fail.locked_until - now()) / 60)));
+  end if;
+
+  select * into v_acc from accounts where name = p_name and role = 'mb_admin';
+  if v_acc.pass_hash is null or crypt(coalesce(p_pass, ''), v_acc.pass_hash) <> v_acc.pass_hash then
+    if v_acc.pass_hash is null then
+      perform crypt(coalesce(p_pass, ''), gen_salt('bf', 10));  -- samakan waktu respons
+    end if;
+    insert into login_fail as f (ip, fails, window_start) values (v_ip, 1, now())
+    on conflict (ip) do update set
+      fails = case when f.window_start < now() - interval '1 hour' then 1 else f.fails + 1 end,
+      window_start = case when f.window_start < now() - interval '1 hour' then now() else f.window_start end;
+    update login_fail set locked_until = now() + interval '1 hour', fails = 0, window_start = now()
+    where ip = v_ip and fails >= 5;
+    perform set_config('response.status', '401', true);
+    return jsonb_build_object('error', 'Nama atau password salah.');
+  end if;
+
+  delete from login_fail where ip = v_ip;
+  v_token := issue_token(v_acc.name, 'mb_admin', interval '7 days');
+  perform set_config('response.headers', jsonb_build_array(jsonb_build_object('Set-Cookie',
+    'mb_jwt=' || v_token || '; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict'))::text, true);
+  return jsonb_build_object('name', v_acc.name, 'role', 'mb_admin');
+end $$;
+
+create or replace function public.logout() returns jsonb
+language plpgsql volatile security definer set search_path = mb_private, pg_temp as $$
+begin
+  update tokens set revoked_at = now()
+  where jti::text = mb_private.claims() ->> 'jti' and role = 'mb_admin';
+  perform set_config('response.headers',
+    '[{"Set-Cookie": "mb_jwt=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"}]', true);
+  return '{}'::jsonb;
+end $$;
+
+-- ------------------------------------------------ perintah admin (psql saja)
+create or replace function mb_private.set_admin(p_name text, p_pass text) returns void
+language plpgsql security definer set search_path = mb_private, public, pg_temp as $$
+begin
+  if char_length(coalesce(p_pass, '')) < 12 then
+    raise exception 'Password minimal 12 karakter';
+  end if;
+  if exists (select 1 from accounts where role = 'mb_admin' and name <> p_name) then
+    raise exception 'Sudah ada admin lain; hanya boleh satu akun admin';
+  end if;
+  insert into accounts (name, pass_hash, role) values (p_name, crypt(p_pass, gen_salt('bf', 10)), 'mb_admin')
+  on conflict (name) do update set pass_hash = excluded.pass_hash
+  where accounts.role = 'mb_admin';
+  if not found then
+    raise exception 'Nama % sudah dipakai Muse', p_name;
+  end if;
+  insert into settings (k, v) values ('admin_name', p_name) on conflict (k) do update set v = excluded.v;
+  insert into mt_members (name, role) values (p_name, 'Owner')
+  on conflict (name) do update set role = 'Owner', deleted_at = null;
+  update tokens set revoked_at = now() where name = p_name and revoked_at is null;
+end $$;
+
+create or replace function mb_private.muse_token(p_name text) returns text
+language plpgsql security definer set search_path = mb_private, public, pg_temp as $$
+begin
+  insert into accounts (name, role) values (p_name, 'mb_muse') on conflict (name) do nothing;
+  if not exists (select 1 from accounts where name = p_name and role = 'mb_muse') then
+    raise exception 'Nama % sudah dipakai admin', p_name;
+  end if;
+  -- Muse yang pernah dicabut lalu didaftarkan lagi mulai dari riwayat baru.
+  insert into mt_members (name, role) values (p_name, 'Muse')
+  on conflict (name) do update set deleted_at = null,
+    joined_at = case when mt_members.deleted_at is null then mt_members.joined_at else now() end;
+  update tokens set revoked_at = now() where name = p_name and revoked_at is null;
+  return issue_token(p_name, 'mb_muse', interval '365 days');
+end $$;
+
+create or replace function mb_private.revoke_muse(p_name text) returns void
+language plpgsql security definer set search_path = mb_private, public, pg_temp as $$
+begin
+  update tokens set revoked_at = now() where name = p_name and role = 'mb_muse' and revoked_at is null;
+  update mt_members set deleted_at = now() where name = p_name and role = 'Muse';
+end $$;
+
+-- ------------------------------------------------------------ hak fungsi
+-- Postgres memberi EXECUTE ke PUBLIC untuk setiap fungsi baru, dan ALTER DEFAULT
+-- PRIVILEGES per schema tidak bisa mencabutnya. Cabut semua, lalu beri yang perlu.
+revoke execute on all functions in schema public, mb_private from public;
+grant execute on function mb_private.claims(), mb_private.me(), mb_private.check_token()
+  to mb_anon, mb_admin, mb_muse;
+grant execute on function public.login(text, text) to mb_anon;
+grant execute on function public.logout() to mb_admin;
+grant execute on function public.whoami(), public.mt_fingerprint(), public.mt_delta(bigint, integer)
+  to mb_admin, mb_muse;
